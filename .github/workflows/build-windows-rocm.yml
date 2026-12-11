@@ -32,6 +32,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-rocm-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   PYVER: '3.12'
   ROCM_ARCH: ${{ inputs.arch || 'gfx1100' }}
@@ -133,7 +137,7 @@ jobs:
           $bcdir = $bc.DirectoryName
           Write-Output "device libs: $bcdir"
           "HIP_DEVICE_LIB_PATH=$bcdir" >> $env:GITHUB_ENV
-          "HIPCC_COMPILE_FLAGS_APPEND=--rocm-device-lib-path=`"$bcdir`"" >> $env:GITHUB_ENV
+          "HIPCC_COMPILE_FLAGS_APPEND=--rocm-device-lib-path=$bcdir" >> $env:GITHUB_ENV
           "ROCM_HOME=$root" >> $env:GITHUB_ENV
           "ROCM_PATH=$root" >> $env:GITHUB_ENV
           "HIP_PATH=$root" >> $env:GITHUB_ENV
