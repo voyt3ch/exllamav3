@@ -138,6 +138,7 @@ jobs:
           Write-Output "device libs: $bcdir"
           "HIP_DEVICE_LIB_PATH=$bcdir" >> $env:GITHUB_ENV
           "HIPCC_COMPILE_FLAGS_APPEND=--rocm-device-lib-path=$bcdir" >> $env:GITHUB_ENV
+          Get-ChildItem -Path "$root\lib\llvm\lib\clang" -Recurse -Filter "clang_rt.builtins*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "compiler-rt: $($_.FullName)" }
           "ROCM_HOME=$root" >> $env:GITHUB_ENV
           "ROCM_PATH=$root" >> $env:GITHUB_ENV
           "HIP_PATH=$root" >> $env:GITHUB_ENV

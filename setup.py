@@ -87,6 +87,20 @@ if hip:
 # The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
 # of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
 libraries = ["hipblas"] if hip else ["cublas", "cublasLt"] if windows else []
+extra_link_args = []
+
+# Windows ROCm: hipcc lowers float <-> _Float16 conversions in host code to compiler-rt calls
+# (__truncsfhf2, __extendhfsf2), which MSVC's link.exe does not supply; link clang's builtins library
+if hip and windows:
+    import glob
+    rocm_root = cpp_extension.ROCM_HOME or os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH") or ""
+    builtins = sorted(glob.glob(os.path.join(rocm_root, "lib", "llvm", "lib", "clang", "*", "lib", "windows", "clang_rt.builtins-x86_64.lib")))
+    builtins += sorted(glob.glob(os.path.join(rocm_root, "lib", "llvm", "lib", "clang", "*", "lib", "x86_64-pc-windows-msvc", "clang_rt.builtins.lib")))
+    if builtins:
+        print(f" -- Linking compiler-rt builtins: {builtins[-1]}")
+        extra_link_args.append(builtins[-1])
+    else:
+        print(" !! clang_rt.builtins not found under the ROCm SDK; float16 conversions may not link")
 
 # Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
 if precompile and torch and windows and not hip and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
@@ -101,6 +115,7 @@ setup_kwargs = (
                 sources,
                 extra_compile_args=extra_compile_args,
                 libraries=libraries,
+                extra_link_args=extra_link_args,
             )
         ],
         "cmdclass": {"build_ext": cpp_extension.BuildExtension},
