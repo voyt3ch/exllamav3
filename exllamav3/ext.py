@@ -96,7 +96,11 @@ else:
         hip = bool(torch.version.hip),
     )
 
-    if windows:
+    if windows and torch.version.hip:
+        # Windows ROCm: host C++ through $CXX (clang-cl), HIP units through hipcc (mirrors setup.py)
+        extra_cflags += ["/O2", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"]
+        extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+    elif windows:
         # TODO: preprocessor and lean_and_mean flags are needed for Windows cu132 build, verify that they don't break
         #       older cu128 builds
         # NOMINMAX: windows.h otherwise defines min/max function-like macros that break every
@@ -136,8 +140,11 @@ else:
     extra_ldflags = []
 
     if windows:
-        # cuBLASLt is called directly by igemm_had.cu
-        extra_ldflags += ["cublas.lib", "cublasLt.lib"]
+        if torch.version.hip:
+            extra_ldflags += ["hipblas.lib"]
+        else:
+            # cuBLASLt is called directly by igemm_had.cu
+            extra_ldflags += ["cublas.lib", "cublasLt.lib"]
         if sys.base_prefix != sys.prefix:
             extra_ldflags += [f"/LIBPATH:{os.path.join(sys.base_prefix, 'libs')}"]
     elif torch.version.hip:
@@ -159,7 +166,7 @@ else:
                 "HIP_VISIBLE_DEVICES (HIP honors both), or set PYTORCH_ROCM_ARCH (e.g. gfx1100) explicitly."
             )
         use_rocm_sdk_devel(torch.utils.cpp_extension)
-        extra_cflags += hip_include_flags(sources_dir)
+        extra_cflags += hip_include_flags(sources_dir, msvc = windows)
         extra_cuda_cflags += hip_include_flags(sources_dir)
         # Flags hipcc would add from its environment go on the command line instead, where the ccache wrapper
         # (hip_compiler_wrapper) hashes them; left to hipcc, a changed define is a cache hit on the old object
@@ -172,7 +179,7 @@ else:
         # Dependency files for the HIP compile rule (header edits rebuild their includers) and the
         # ccache/sccache wrapper torch applies to CUDA builds only
         patch_hip_ninja_file_writer(torch.utils.cpp_extension)
-    if windows and (clang_cl := clang_cl_for_cpu_units()):
+    if windows and not torch.version.hip and (clang_cl := clang_cl_for_cpu_units()):
         # Opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL)
         patch_clang_cl_ninja_file_writer(torch.utils.cpp_extension, clang_cl)
     try:

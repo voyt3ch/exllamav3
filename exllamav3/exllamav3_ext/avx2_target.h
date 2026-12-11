@@ -14,6 +14,14 @@ bool is_f16c_supported();
     #define AVX2_TARGET_OPTIONAL __attribute__((target_clones("avx2","default")))
     #define AVX_TARGET __attribute__((target("avx")))
     #define AVX_F16C_TARGET __attribute__((target("avx,f16c")))
+#elif defined(_WIN32) && defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+    // clang-cl (Windows ROCm builds): like GCC/Clang on Linux, intrinsics need the ISA enabled per
+    // function. No target_clones: function multiversioning needs ifunc, which COFF lacks
+    #define AVX2_TARGET __attribute__((target("avx2")))
+    #define AVX2_F16C_TARGET __attribute__((target("avx2,f16c")))
+    #define AVX2_TARGET_OPTIONAL
+    #define AVX_TARGET __attribute__((target("avx")))
+    #define AVX_F16C_TARGET __attribute__((target("avx,f16c")))
 #else
     #define AVX2_TARGET
     #define AVX2_F16C_TARGET

@@ -1,0 +1,239 @@
+name: Build Windows ROCm wheel (gfx1100)
+run-name: Windows ROCm wheel (${{ github.ref_name }})
+
+# Builds an exllamav3 wheel for Windows with AMD's pip ROCm SDK (TheRock) and its torch build, for
+# RDNA3 (gfx1100 by default). No GPU is needed to compile. The wheel only loads with the same torch
+# build it was compiled against: the job summary names it.
+
+on:
+  push:
+    branches:
+      - claude/project-thread-y7jl8i
+    paths:
+      - .github/workflows/build-windows-rocm.yml
+      - setup.py
+      - exllamav3/util/cuda_flags.py
+      - exllamav3/exllamav3_ext/**
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'PYTORCH_ROCM_ARCH'
+        default: 'gfx1100'
+        type: string
+      torch_spec:
+        description: 'torch requirement (empty: newest available)'
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYVER: '3.12'
+  ROCM_ARCH: ${{ inputs.arch || 'gfx1100' }}
+  TORCH_SPEC: ${{ inputs.torch_spec || '' }}
+  # Index candidates, tried in order until one has Windows torch ROCm wheels for the arch family
+  INDEXES: >-
+    https://repo.amd.com/rocm/whl/gfx110X-all/
+    https://rocm.nightlies.amd.com/v2/gfx110X-all/
+    https://stable.repo.amd.com/rocm/pytorch/whl-next/
+  MSVC_TOOLSET: '14.44'
+  MAX_JOBS: '4'
+
+jobs:
+  build:
+    name: Windows P3.12 ROCm ${{ inputs.arch || 'gfx1100' }}
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYVER }}
+
+      - name: List MSVC toolsets and LLVM
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Write-Output "VS: $vs"
+          Get-ChildItem "$vs\VC\Tools\MSVC" | ForEach-Object { $_.Name }
+          Get-Command clang-cl -ErrorAction SilentlyContinue | Format-List Source
+          Get-PSDrive C | Format-List Used,Free
+
+      - name: Install torch and the ROCm SDK
+        shell: python
+        run: |
+          import json, os, re, subprocess, sys, urllib.request
+
+          def sh(*args, check = True):
+              print("+", " ".join(args), flush = True)
+              return subprocess.run(args, check = check).returncode
+
+          def listing(url, project):
+              try:
+                  with urllib.request.urlopen(url.rstrip("/") + "/" + project + "/", timeout = 60) as r:
+                      html = r.read().decode("utf-8", "replace")
+              except Exception as e:
+                  print(f"  {url}{project}/: {e}")
+                  return []
+              return sorted(set(re.findall(r'>\s*([^<>\s]+\.whl)', html)) | set(re.findall(r'/([^/"#<>]+\.whl)', html)))
+
+          tag = "cp" + os.environ["PYVER"].replace(".", "")
+          chosen = None
+          for url in os.environ["INDEXES"].split():
+              wheels = [w for w in listing(url, "torch") if "win_amd64" in w and tag in w]
+              print(f"{url}: {len(wheels)} torch {tag} win_amd64 wheels")
+              for w in wheels[-12:]:
+                  print("   ", w)
+              if wheels and chosen is None:
+                  chosen = url
+          if chosen is None:
+              sys.exit("No index has Windows torch ROCm wheels for this Python")
+          for w in [w for w in listing(chosen, "rocm") if w.endswith(".tar.gz") or "rocm-" in w][-8:]:
+              print("   rocm:", w)
+
+          spec = os.environ.get("TORCH_SPEC") or "torch"
+          pip = [sys.executable, "-m", "pip", "install", "--pre", "--extra-index-url", chosen]
+          sh(*pip, spec)
+          out = subprocess.check_output([sys.executable, "-c",
+              "import torch; print(torch.__version__); print(torch.version.hip)"], text = True).split()
+          torch_ver, hip_ver = out[0], out[1]
+          print("torch", torch_ver, "hip", hip_ver)
+          if hip_ver == "None":
+              sys.exit("Installed torch is not a ROCm build")
+          m = re.search(r"\+rocm(?:sdk)?([0-9][0-9a-z.]*)", torch_ver)
+          rocm_pin = m.group(1) if m else None
+          # The SDK has to match the torch build: take torch's own requirement on it
+          req = subprocess.check_output([sys.executable, "-c",
+              "import importlib.metadata as m; print('\\n'.join(m.requires('torch') or []))"], text = True)
+          print("torch requires:\n" + req)
+          rocm_reqs = [r.split(";")[0].strip() for r in req.splitlines() if r.lower().startswith("rocm")]
+          rocm_req = next((r for r in rocm_reqs if re.match(r"rocm\s*(\[|=|>|<|~|$)", r)), None)
+          if rocm_req:
+              m2 = re.search(r"==\s*([^\s,;]+)", rocm_req)
+              if m2:
+                  rocm_pin = m2.group(1)
+          target = f"rocm[libraries,devel]=={rocm_pin}" if rocm_pin else "rocm[libraries,devel]"
+          if sh(*pip, target, check = False) != 0:
+              sh(*pip, "rocm[libraries,devel]")
+          arch = os.environ["ROCM_ARCH"]
+          # Device kernel libraries for the target (newer multi-arch torch wheels); optional for building
+          sh(*pip, f"{spec.split('==')[0].split('[')[0]}[device-{arch}]=={torch_ver}", check = False)
+          sh(sys.executable, "-m", "rocm_sdk", "init", check = False)
+          sh(sys.executable, "-m", "rocm_sdk", "version", check = False)
+          sh(*pip, "build", "setuptools", "wheel", "packaging", "ninja", "numpy")
+          sh(sys.executable, "-m", "pip", "list")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"TORCH_BUILD={torch_ver}\nROCM_INDEX={chosen}\n")
+
+      - name: Locate ROCm tools
+        run: |
+          $root = (python -m rocm_sdk path --root).Trim()
+          $bin = (python -m rocm_sdk path --bin).Trim()
+          Write-Output "ROCm root: $root"
+          Write-Output "ROCm bin:  $bin"
+          $clangcl = Get-ChildItem -Path $root -Recurse -Filter clang-cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $clangcl) { throw "clang-cl.exe not found in the ROCm SDK" }
+          Write-Output "clang-cl:  $($clangcl.FullName)"
+          & $clangcl.FullName --version
+          Get-ChildItem "$root\lib" -Filter *.lib | ForEach-Object { $_.Name } | Select-Object -First 60
+          Test-Path "$root\include\hipblas\hipblas.h"
+          "ROCM_HOME=$root" >> $env:GITHUB_ENV
+          "ROCM_PATH=$root" >> $env:GITHUB_ENV
+          "HIP_PATH=$root" >> $env:GITHUB_ENV
+          "CXX=$($clangcl.FullName)" >> $env:GITHUB_ENV
+          "CC=$($clangcl.FullName)" >> $env:GITHUB_ENV
+          $bin >> $env:GITHUB_PATH
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: ${{ env.MSVC_TOOLSET }}
+
+      - name: Build wheel
+        id: build
+        continue-on-error: true
+        run: |
+          $env:DISTUTILS_USE_SDK = "1"
+          $env:PYTORCH_ROCM_ARCH = "${{ env.ROCM_ARCH }}"
+          $env:EXLLAMA_EXT_COMPRESS = "1"
+          $env:BUILD_TARGET = "rocm"
+          Write-Output "cl: $((Get-Command cl).Source)"
+          Write-Output "link: $((Get-Command link).Source)"
+          python -m build --wheel --no-isolation 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      - name: Collect every compile error
+        if: steps.build.outcome == 'failure'
+        run: |
+          $ninja = Get-ChildItem -Path build -Recurse -Filter build.ninja -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($ninja) {
+            Copy-Item $ninja.FullName build.ninja.txt
+            ninja -k 0 -j $env:MAX_JOBS -C $ninja.DirectoryName 2>&1 | Tee-Object -FilePath errors.log | Out-Null
+            $log = "errors.log"
+          } else {
+            $log = "build.log"
+          }
+          # Annotations are readable from the checks API: one per failing unit, first error line
+          $seen = @{}
+          $n = 0
+          foreach ($line in Get-Content $log) {
+            if ($line -match '(error|Error|LNK\d+|fatal)' -and $line -notmatch 'warning' -and $n -lt 45) {
+              $key = $line.Substring(0, [Math]::Min(200, $line.Length))
+              if (-not $seen.ContainsKey($key)) {
+                $seen[$key] = 1
+                $n++
+                $msg = $line -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+                Write-Output "::error title=build::$($msg.Substring(0, [Math]::Min(900, $msg.Length)))"
+              }
+            }
+          }
+          Get-Content $log -Tail 150
+          exit 1
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows-rocm-${{ env.ROCM_ARCH }}
+          path: |
+            build.log
+            errors.log
+            build.ninja.txt
+          if-no-files-found: ignore
+
+      - name: Import the wheel
+        if: steps.build.outcome == 'success'
+        run: |
+          $whl = Get-ChildItem dist -Filter *.whl | Select-Object -First 1
+          Write-Output "Wheel: $($whl.Name) ($([Math]::Round($whl.Length / 1MB, 1)) MB)"
+          python -m pip install --no-deps $whl.FullName
+          Set-Location $env:RUNNER_TEMP
+          # A prebuilt extension loads without a GPU; this catches unresolved imports (missing DLL symbols)
+          python -c "import torch, exllamav3_ext; print('extension loaded:', exllamav3_ext.__file__)" 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\import.log"
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in Get-Content "$env:GITHUB_WORKSPACE\import.log") { Write-Output "::error title=import::$line" }
+            exit 1
+          }
+
+      - name: Summary
+        if: steps.build.outcome == 'success'
+        run: |
+          $whl = Get-ChildItem dist -Filter *.whl | Select-Object -First 1
+          @"
+          ## exllamav3 Windows ROCm wheel
+          - Wheel: ``$($whl.Name)``
+          - Built against torch ``$env:TORCH_BUILD`` from $env:ROCM_INDEX
+          - Arch: $env:ROCM_ARCH, Python $env:PYVER
+          "@ >> $env:GITHUB_STEP_SUMMARY
+          Write-Output "::notice title=torch::Built against torch $env:TORCH_BUILD from $env:ROCM_INDEX"
+
+      - name: Upload wheel
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: exllamav3-windows-rocm-${{ env.ROCM_ARCH }}-py${{ env.PYVER }}
+          path: dist/*.whl
