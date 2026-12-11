@@ -273,13 +273,17 @@ def patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl: str) -> None:
     cpp_extension._exllamav3_clang_cl_patched = True
 
 
-def hip_include_flags(sources_dir: str) -> list[str]:
+def hip_include_flags(sources_dir: str, msvc_style: bool = False) -> list[str]:
     """
     Flags for every translation unit of a ROCm build, host C++ and HIP alike: force-include the compat
     layer (rocm/compat.h) and put the stand-ins for CUDA-only headers (rocm/include) on the path.
+    msvc_style: spell the forced include as /FI, for a clang-cl host compiler (Windows), which does not
+    take -include.
     """
     rocm_dir = os.path.abspath(os.path.join(sources_dir, "rocm"))
-    return ["-include", os.path.join(rocm_dir, "compat.h"), "-I" + os.path.join(rocm_dir, "include")]
+    compat = os.path.join(rocm_dir, "compat.h")
+    force = ["/FI" + compat] if msvc_style else ["-include", compat]
+    return force + ["-I" + os.path.join(rocm_dir, "include")]
 
 
 def cuda_cflags(cuda_home: str | None = None, debug: bool = False, hip: bool = False) -> list[str]:

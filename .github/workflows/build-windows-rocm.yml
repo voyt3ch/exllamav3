@@ -1,0 +1,183 @@
+name: Windows ROCm wheel (gfx1100)
+run-name: Windows ROCm wheel (${{ inputs.arch || 'gfx1100' }}, torch ${{ inputs.torch || '2.15.0' }}+rocm${{ inputs.rocm || '10.2.0' }})
+
+# Builds an exllamav3 wheel for Windows against AMD's pip ROCm SDK (TheRock) and its torch build. The
+# compile needs no GPU, so a hosted Windows runner does it; the wheel is uploaded as a workflow artifact.
+# Recipe after upstream issue #643: clang-cl as the host compiler, hipcc for the device code, MSVC 14.44
+# (VS 2022 17.14, the windows-2022 image's toolset) for the headers and the linker.
+
+on:
+  push:
+    branches:
+      - claude/project-thread-2x7lks
+    paths:
+      - .github/workflows/build-windows-rocm.yml
+      - setup.py
+      - exllamav3/util/cuda_flags.py
+      - exllamav3/exllamav3_ext/**
+  workflow_dispatch:
+    inputs:
+      torch:
+        description: torch version (without the +rocm suffix)
+        default: '2.15.0'
+        type: string
+      rocm:
+        description: ROCm SDK version
+        default: '10.2.0'
+        type: string
+      arch:
+        description: PYTORCH_ROCM_ARCH
+        default: 'gfx1100'
+        type: string
+      pyver:
+        description: Python version
+        default: '3.12'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-rocm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows ROCm ${{ inputs.arch || 'gfx1100' }}
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TORCH_VER: ${{ inputs.torch || '2.15.0' }}
+      ROCM_VER: ${{ inputs.rocm || '10.2.0' }}
+      ROCM_ARCH: ${{ inputs.arch || 'gfx1100' }}
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Enable long paths
+        run: git config --system core.longpaths true
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.pyver || '3.12' }}
+
+      - name: Show toolchain
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -products * -format text | Select-String "installationPath|catalog_productDisplayVersion"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Get-ChildItem "$vs\VC\Tools\MSVC" | Select-Object -ExpandProperty Name
+          python --version
+
+      - name: List ROCm wheel indexes
+        continue-on-error: true
+        run: |
+          foreach ($u in @(
+            "https://stable.repo.amd.com/rocm/whl-next/torch/",
+            "https://stable.repo.amd.com/rocm/pytorch/whl-next/torch/",
+            "https://stable.repo.amd.com/rocm/core/whl-next/rocm/",
+            "https://stable.repo.amd.com/rocm/whl-next/rocm/")) {
+            Write-Host "=== $u"
+            try {
+              $html = (Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60).Content
+              [regex]::Matches($html, 'href="[^"]*?/?([^/"#]+\.(whl|tar\.gz))') |
+                ForEach-Object { $_.Groups[1].Value } |
+                Where-Object { $_ -match 'win_amd64|\.tar\.gz' } |
+                Select-Object -Last 40 | ForEach-Object { Write-Host "  $_" }
+            } catch { Write-Host "  (not reachable: $($_.Exception.Message))" }
+          }
+
+      - name: Install torch and the ROCm SDK
+        run: |
+          python -m pip install --upgrade pip uv
+          $idx = @(
+            "--extra-index-url", "https://stable.repo.amd.com/rocm/whl-next/",
+            "--extra-index-url", "https://stable.repo.amd.com/rocm/pytorch/whl-next/",
+            "--extra-index-url", "https://stable.repo.amd.com/rocm/core/whl-next/"
+          )
+          python -m uv pip install --system --index-strategy unsafe-best-match @idx `
+            "torch[device-$env:ROCM_ARCH]==$env:TORCH_VER+rocm$env:ROCM_VER" "rocm[libraries,devel]==$env:ROCM_VER"
+          if ($LASTEXITCODE -ne 0) { throw "torch / ROCm SDK install failed" }
+          python -m uv pip install --system --upgrade build "setuptools==84.0.0" wheel packaging ninja safetensors tokenizers numpy
+          if ($LASTEXITCODE -ne 0) { throw "build tools install failed" }
+          # Expand the SDK's development tree (shipped as an archive inside the devel wheel)
+          python -m rocm_sdk init
+          python -m rocm_sdk version
+          python -m pip list | Select-String "torch|rocm"
+          python -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip)"
+
+      - name: Locate the ROCm toolchain
+        id: rocm
+        run: |
+          $root = (python -m rocm_sdk path --root).Trim()
+          $bin = (python -m rocm_sdk path --bin).Trim()
+          Write-Host "ROCm root: $root"
+          Write-Host "ROCm bin:  $bin"
+          Get-ChildItem $bin -Filter *.exe | Select-Object -ExpandProperty Name | Select-Object -First 60
+          if (-not (Test-Path "$root\include\hipblas\hipblas.h")) { throw "hipblas headers missing under $root" }
+          Get-ChildItem "$root\lib" -Filter "hipblas*.lib" | Select-Object -ExpandProperty FullName
+          # clang-cl: the SDK's own LLVM first (same clang as hipcc), the runner's LLVM otherwise
+          $clangCl = Get-ChildItem -Path $root -Recurse -Filter clang-cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $clangCl) { $clangCl = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $clangCl -and (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe')) { $clangCl = 'C:\Program Files\LLVM\bin\clang-cl.exe' }
+          if (-not $clangCl) { throw "clang-cl.exe not found" }
+          Write-Host "clang-cl: $clangCl"
+          & $clangCl --version
+          "ROCM_ROOT=$root" >> $env:GITHUB_OUTPUT
+          "CLANG_CL=$clangCl" >> $env:GITHUB_OUTPUT
+
+      - name: Build wheel
+        timeout-minutes: 320
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Write-Host "MSVC toolset: $env:VCToolsVersion"
+
+          $env:DISTUTILS_USE_SDK = "1"
+          $env:ROCM_HOME = "${{ steps.rocm.outputs.ROCM_ROOT }}"
+          $env:ROCM_PATH = $env:ROCM_HOME
+          $env:HIP_PATH = $env:ROCM_HOME
+          $env:CXX = "${{ steps.rocm.outputs.CLANG_CL }}"
+          $env:PYTORCH_ROCM_ARCH = $env:ROCM_ARCH
+          $env:BUILD_TARGET = "rocm"
+          $env:EXLLAMA_EXT_COMPRESS = "1"
+          $env:MAX_JOBS = "4"
+
+          $tag = "+rocm$($env:ROCM_VER.Substring(0, $env:ROCM_VER.LastIndexOf('.')))-torch$env:TORCH_VER-$env:ROCM_ARCH"
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
+          python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=$tag" 2>&1 | Tee-Object -FilePath logs/build.log
+          if ($LASTEXITCODE -ne 0) { throw "wheel build failed ($LASTEXITCODE)" }
+          Get-ChildItem dist
+
+      - name: Import check (no GPU on the runner)
+        continue-on-error: true
+        run: |
+          $wheel = Get-ChildItem dist/*.whl | Select-Object -First 1
+          python -m pip install --no-deps $wheel.FullName
+          Push-Location $env:RUNNER_TEMP
+          python -c "import exllamav3, exllamav3.ext, exllamav3.version; print('precompiled:', exllamav3.ext.is_precompiled_extension_available(), exllamav3.version.__version__)" 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE/logs/import.log"
+          Pop-Location
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: exllamav3-win-rocm${{ env.ROCM_VER }}-torch${{ env.TORCH_VER }}-${{ env.ROCM_ARCH }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            logs/
+            build/**/build.ninja
+          if-no-files-found: ignore
+          retention-days: 14

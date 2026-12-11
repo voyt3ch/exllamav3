@@ -81,7 +81,13 @@ static const half2* quantize_codebook(int device, int cb, const at::Tensor& inpu
     }
     else entry.ready.block(stream);
     // Protect outstanding uses if the host thread exits and releases its cached tensor.
+#if defined(USE_ROCM) && defined(_WIN32)
+    // The Windows ROCm torch build does not export the caching allocator's global (the inline recordStream
+    // reads it directly, an unresolved import at link time); the tensor op takes the same path through torch
+    entry.table.record_stream(stream);
+#else
     c10::cuda::CUDACachingAllocator::recordStream(entry.table.storage().data_ptr(), stream);
+#endif
     return reinterpret_cast<const half2*>(entry.table.data_ptr());
 }
 

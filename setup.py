@@ -32,7 +32,18 @@ extra_cuda_cflags = cuda_flags.cuda_cflags(
     hip = bool(torch_version.hip),
 ) if precompile and torch else []
 
-if windows:
+hip = bool(precompile and torch and torch_version.hip)
+
+if windows and hip:
+    # Windows ROCm (TheRock torch wheels): host units go through clang-cl (CXX=clang-cl, needed for the
+    # GCC-style attributes in rocm/compat.h), device units through hipcc. hipcc is a clang driver, not
+    # nvcc, so none of the -Xcompiler flags below apply; torch drops the /-style cflags from the hipcc
+    # command line by itself
+    extra_cflags += ["/O2", "/Zc:preprocessor", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"]
+    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+    if ext_debug:
+        extra_cflags += ["/Zi"]
+elif windows:
     # NOMINMAX: windows.h otherwise defines min/max function-like macros that break every
     # std::min/std::max call site parsed after it (WIN32_LEAN_AND_MEAN does not suppress them).
     # Defined globally so it holds regardless of include order in any TU.
@@ -53,8 +64,6 @@ else:
         extra_cflags += ["-ftime-report", "-DTORCH_USE_CUDA_DSA"]
         extra_cuda_cflags += []
 
-hip = bool(torch and torch_version.hip)
-
 # nvcc's host compiler; hipcc takes no -ccbin
 if not hip and (cuda_host_cxx := os.environ.get("CUDAHOSTCXX")):
     extra_cuda_cflags += ["-ccbin", cuda_host_cxx]
@@ -73,15 +82,16 @@ sources = [
 
 if hip:
     cuda_flags.use_rocm_sdk_devel(cpp_extension)
-    extra_cflags += cuda_flags.hip_include_flags(sources_dir)
+    # clang-cl takes /FI for the forced include; hipcc keeps the GCC spelling
+    extra_cflags += cuda_flags.hip_include_flags(sources_dir, msvc_style = windows)
     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
 
 # The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
 # of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
-libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
+libraries = ["hipblas"] if hip else ["cublas", "cublasLt"] if windows else []
 
 # Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
-if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
+if precompile and torch and windows and not hip and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
     cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
     print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
 
