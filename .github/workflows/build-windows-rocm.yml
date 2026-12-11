@@ -125,6 +125,15 @@ jobs:
           & $clangcl.FullName --version
           Get-ChildItem "$root\lib" -Filter *.lib | ForEach-Object { $_.Name } | Select-Object -First 60
           Test-Path "$root\include\hipblas\hipblas.h"
+          # hipcc looks for the device bitcode libraries (ocml.bc, ...) relative to its ROCm path; in the pip
+          # SDK they can sit in another package (the device wheel or core), so name the directory outright
+          $site = Split-Path $root -Parent
+          $bc = Get-ChildItem -Path $site -Recurse -Filter ocml.bc -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $bc) { throw "ROCm device libraries (ocml.bc) not found under $site" }
+          $bcdir = $bc.DirectoryName
+          Write-Output "device libs: $bcdir"
+          "HIP_DEVICE_LIB_PATH=$bcdir" >> $env:GITHUB_ENV
+          "HIPCC_COMPILE_FLAGS_APPEND=--rocm-device-lib-path=`"$bcdir`"" >> $env:GITHUB_ENV
           "ROCM_HOME=$root" >> $env:GITHUB_ENV
           "ROCM_PATH=$root" >> $env:GITHUB_ENV
           "HIP_PATH=$root" >> $env:GITHUB_ENV
@@ -165,7 +174,7 @@ jobs:
           $seen = @{}
           $n = 0
           foreach ($line in Get-Content $log) {
-            if ($line -match '(error|Error|LNK\d+|fatal)' -and $line -notmatch 'warning' -and $n -lt 45) {
+            if ($line -match '(error|LNK\d+|fatal)' -and $line -notmatch '(warning|Note: including)' -and $n -lt 45) {
               $key = $line.Substring(0, [Math]::Min(200, $line.Length))
               if (-not $seen.ContainsKey($key)) {
                 $seen[$key] = 1
